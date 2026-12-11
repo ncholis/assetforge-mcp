@@ -1,0 +1,40 @@
+{
+  "manifest_version": "0.3",
+  "name": "assetforge-mcp",
+  "display_name": "AssetForge",
+  "version": "0.1.0",
+  "description": "Inspect, validate and optimize 3D assets (.glb, .gltf, .obj). No Blender, no GPU.",
+  "author": { "name": "ncholis", "url": "https://github.com/ncholis" },
+  "repository": { "type": "git", "url": "https://github.com/ncholis/assetforge-mcp" },
+  "homepage": "https://github.com/ncholis/assetforge-mcp",
+  "license": "MIT",
+  "keywords": ["gltf", "glb", "3d", "mesh", "optimization"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/linux/assetforge-mcp",
+    "mcp_config": {
+      "command": "${__dirname}/server/linux/assetforge-mcp",
+      "args": ["serve"],
+      "env": {},
+      "platform_overrides": {
+        "darwin": { "command": "${__dirname}/server/darwin/assetforge-mcp" },
+        "win32": { "command": "${__dirname}/server/win32/assetforge-mcp.exe" }
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "inspect_3d_asset",
+      "description": "Report geometry, bounding box, materials, textures and anomalies of a 3D file."
+    },
+    {
+      "name": "validate_3d_asset",
+      "description": "Check a 3D file against the roblox, threejs or unity budget."
+    },
+    {
+      "name": "optimize_3d_asset",
+      "description": "Simplify meshes, downscale textures and write an optimized .glb."
+    }
+  ],
+  "compatibility": { "platforms": ["darwin", "win32", "linux"] }
+}

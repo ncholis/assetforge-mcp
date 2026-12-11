@@ -1,0 +1,8 @@
+# Requires the binary on PATH: cargo install assetforge-mcp
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties: {}
+  commandFunction: |-
+    (config) => ({ command: 'assetforge-mcp', args: ['serve'] })
