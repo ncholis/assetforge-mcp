@@ -73,7 +73,8 @@ plus the full inspection report. Read-only."
         description = "Simplify meshes with meshoptimizer to target_ratio of the original triangle \
 count (0.05-1.0, default 0.5), optionally downscale textures above max_texture_size pixels, and \
 write a self-contained binary .glb to output_path. Keeps node hierarchy, materials, normals and UVs; \
-drops skins, animations and morph targets. Writes a file; never modifies the input."
+drops skins, animations and morph targets. Returns target_reached=false when it stopped above the \
+ratio; aggressive=true forces it at the cost of shape. Writes a file; never modifies the input."
     )]
     async fn optimize_3d_asset(
         &self,

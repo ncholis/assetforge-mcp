@@ -188,6 +188,10 @@ pub struct OptimizeOptions {
     /// Downscale textures whose width or height exceeds this many pixels.
     #[serde(default)]
     pub max_texture_size: Option<u32>,
+    /// Reach `target_ratio` even if it deforms the shape: ignores `target_error`
+    /// and may merge or remove disconnected parts.
+    #[serde(default)]
+    pub aggressive: bool,
 }
 
 impl Default for OptimizeOptions {
@@ -196,6 +200,7 @@ impl Default for OptimizeOptions {
             target_ratio: 0.5,
             target_error: default_target_error(),
             max_texture_size: None,
+            aggressive: false,
         }
     }
 }
@@ -231,6 +236,8 @@ pub struct OptimizeResult {
     pub original_triangles: usize,
     pub optimized_triangles: usize,
     pub reduction_percent: f32,
+    /// False when simplification stopped above `target_ratio` (5% tolerance).
+    pub target_reached: bool,
     pub original_size_bytes: u64,
     pub optimized_size_bytes: u64,
 }

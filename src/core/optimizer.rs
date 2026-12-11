@@ -8,7 +8,7 @@ use gltf::mesh::Mode;
 use image::ImageFormat;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::core::inspector::{gltf_image_bytes, inspect_file, load_gltf, triangle_list};
 use crate::core::models::{AssetFormat, OptimizeOptions, OptimizeResult};
@@ -21,17 +21,20 @@ const FLOAT: u32 = 5126;
 const UNSIGNED_SHORT: u32 = 5123;
 const UNSIGNED_INT: u32 = 5125;
 const JPEG_QUALITY: u8 = 90;
+const NORMAL_WEIGHT: f32 = 0.5;
+const UV_WEIGHT: f32 = 0.5;
 
 /// Extensions that describe data this optimizer re-encodes as plain float/index buffers.
-const DROPPED_EXTENSIONS: [&str; 3] = [
+const DROPPED_EXTENSIONS: [&str; 4] = [
     "KHR_draco_mesh_compression",
+    "KHR_meshopt_compression",
     "EXT_meshopt_compression",
     "KHR_mesh_quantization",
 ];
 
 /// Simplifies meshes, optionally downsizes textures, and writes a self-contained `.glb`.
 ///
-/// glTF input keeps its node hierarchy, materials, samplers and cameras.
+/// glTF input keeps its node hierarchy, materials, samplers, cameras and extension data.
 /// Skins, animations and morph targets are dropped: simplification invalidates them.
 pub fn optimize_file(
     input: &Path,
@@ -65,7 +68,11 @@ pub fn optimize_file(
         0.0
     };
 
+    let target = (original.triangles as f32 * opts.target_ratio).round() as usize;
+    let target_reached = optimized.triangles <= target + (target / 20).max(original.meshes);
+
     Ok(OptimizeResult {
+        target_reached,
         input_path: input.display().to_string(),
         output_path: output.display().to_string(),
         original_triangles: original.triangles,
@@ -89,6 +96,8 @@ struct Prim {
     colors: Option<Vec<[f32; 4]>>,
     indices: Vec<u32>,
     material: Option<usize>,
+    /// Source primitive JSON, so `extensions` and `extras` survive the rewrite.
+    source: Map<String, Value>,
 }
 
 impl Prim {
@@ -118,15 +127,63 @@ impl Prim {
         )
         .map_err(|e| AssetForgeError::InvalidAsset(format!("meshopt: {e}")))?;
         // Only the index buffer changes: kept vertices retain their normals, UVs and colors.
-        self.indices = meshopt::simplify(
-            &self.indices,
-            &adapter,
-            target_count,
-            opts.target_error,
-            meshopt::SimplifyOptions::None,
-            None,
-        );
+        // Normals and UVs join the error metric, so shading and texture mapping are not smeared.
+        let (attributes, weights) = self.attributes();
+        // One entry per vertex: the C side reads it whenever the pointer is non-null.
+        let unlocked = vec![false; self.positions.len()];
+        let collapse = |error: f32, options: meshopt::SimplifyOptions| {
+            meshopt::simplify_with_attributes_and_locks(
+                &self.indices,
+                &adapter,
+                &attributes,
+                &weights,
+                weights.len() * std::mem::size_of::<f32>(),
+                &unlocked,
+                target_count,
+                error,
+                options,
+                None,
+            )
+        };
+        let mut result = collapse(opts.target_error, meshopt::SimplifyOptions::None);
+        let limit = target_count + target_count / 20;
+        if opts.aggressive && result.len() > limit {
+            result = collapse(1.0, meshopt::SimplifyOptions::Prune);
+            if result.len() > limit || result.is_empty() {
+                // Last resort: vertex clustering, which ignores topology.
+                let sloppy =
+                    meshopt::simplify_sloppy(&self.indices, &adapter, target_count, 1.0, None);
+                if !sloppy.is_empty() {
+                    result = sloppy;
+                }
+            }
+        }
+        // An empty index accessor is invalid glTF: keep the primitive as it was.
+        if !result.is_empty() {
+            self.indices = result;
+        }
         Ok(())
+    }
+
+    /// Interleaved normal and UV values per vertex, with their weights in the error metric.
+    fn attributes(&self) -> (Vec<f32>, Vec<f32>) {
+        let mut weights = Vec::new();
+        if self.normals.is_some() {
+            weights.extend([NORMAL_WEIGHT; 3]);
+        }
+        if self.uv0.is_some() {
+            weights.extend([UV_WEIGHT; 2]);
+        }
+        let mut data = Vec::with_capacity(self.positions.len() * weights.len());
+        for i in 0..self.positions.len() {
+            if let Some(n) = &self.normals {
+                data.extend(n[i]);
+            }
+            if let Some(uv) = &self.uv0 {
+                data.extend(uv[i]);
+            }
+        }
+        (data, weights)
     }
 
     /// Drops unreferenced vertices and orders the rest by first use (vertex-fetch friendly).
@@ -260,25 +317,28 @@ impl GlbBuilder {
         if let Some(v) = &p.colors {
             attributes["COLOR_0"] = json!(self.push_floats(v, "VEC4", false));
         }
-        let mut prim = json!({
-            "attributes": attributes,
-            "indices": self.push_indices(&p.indices, n),
-            "mode": p.mode,
-        });
-        if let Some(m) = p.material {
-            prim["material"] = json!(m);
+        let mut prim = p.source.clone();
+        prim.remove("targets");
+        if let Some(ext) = prim.get_mut("extensions").and_then(Value::as_object_mut) {
+            ext.retain(|name, _| !DROPPED_EXTENSIONS.contains(&name.as_str()));
         }
-        prim
+        prim.insert("attributes".into(), attributes);
+        prim.insert("indices".into(), json!(self.push_indices(&p.indices, n)));
+        prim.insert("mode".into(), json!(p.mode));
+        if let Some(m) = p.material {
+            prim.insert("material".into(), json!(m));
+        }
+        Value::Object(prim)
     }
 
     /// Simplifies every primitive and returns the glTF `meshes` array.
     fn push_meshes(
         &mut self,
-        meshes: Vec<(Option<String>, Vec<Prim>)>,
+        meshes: Vec<(Map<String, Value>, Vec<Prim>)>,
         opts: &OptimizeOptions,
     ) -> Result<Value, AssetForgeError> {
         let mut out = Vec::with_capacity(meshes.len());
-        for (index, (name, prims)) in meshes.into_iter().enumerate() {
+        for (index, (mut mesh, prims)) in meshes.into_iter().enumerate() {
             if prims.is_empty() {
                 return Err(AssetForgeError::InvalidAsset(format!(
                     "mesh {index} has no primitive with vertex positions"
@@ -291,11 +351,9 @@ impl GlbBuilder {
                 p.compact();
                 json_prims.push(self.push_prim(&p));
             }
-            let mut mesh = json!({ "primitives": json_prims });
-            if let Some(n) = name {
-                mesh["name"] = json!(n);
-            }
-            out.push(mesh);
+            mesh.remove("weights");
+            mesh.insert("primitives".into(), Value::Array(json_prims));
+            out.push(Value::Object(mesh));
         }
         Ok(Value::Array(out))
     }
@@ -305,10 +363,9 @@ impl GlbBuilder {
         while !bin.len().is_multiple_of(4) {
             bin.push(0);
         }
-        root["asset"] = json!({
-            "version": "2.0",
-            "generator": concat!("assetforge-mcp ", env!("CARGO_PKG_VERSION")),
-        });
+        // Merged, not replaced: `asset.copyright` carries attribution.
+        root["asset"]["version"] = json!("2.0");
+        root["asset"]["generator"] = json!(concat!("assetforge-mcp ", env!("CARGO_PKG_VERSION")));
         root["buffers"] = json!([{ "byteLength": bin.len() }]);
         root["bufferViews"] = Value::Array(self.views);
         root["accessors"] = Value::Array(self.accessors);
@@ -362,10 +419,34 @@ fn fit_texture<'a>(
 
 // ---------------------------------------------------------------- glTF input
 
+/// The document exactly as authored. `gltf`'s typed model drops extensions it does not know.
+fn source_json(path: &Path) -> Result<Value, AssetForgeError> {
+    let bytes = fs::read(path).map_err(|e| AssetForgeError::io(path, e))?;
+    if bytes.starts_with(b"glTF") {
+        let glb = gltf::binary::Glb::from_slice(&bytes)?;
+        Ok(serde_json::from_slice(&glb.json)?)
+    } else {
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
 fn rebuild_gltf(input: &Path, opts: &OptimizeOptions) -> Result<Vec<u8>, AssetForgeError> {
     let loaded = load_gltf(input)?;
     let doc = &loaded.doc;
     let mut builder = GlbBuilder::default();
+    let mut root = source_json(input)?;
+    let object = |v: &Value| v.as_object().cloned().unwrap_or_default();
+
+    let instanced = root["nodes"].as_array().is_some_and(|nodes| {
+        nodes
+            .iter()
+            .any(|n| n["extensions"]["EXT_mesh_gpu_instancing"].is_object())
+    });
+    if instanced {
+        return Err(AssetForgeError::InvalidAsset(
+            "optimize does not support EXT_mesh_gpu_instancing".into(),
+        ));
+    }
 
     let mut meshes = Vec::new();
     for mesh in doc.meshes() {
@@ -410,27 +491,30 @@ fn rebuild_gltf(input: &Path, opts: &OptimizeOptions) -> Result<Vec<u8>, AssetFo
                 positions,
                 indices,
                 material: prim.material().index(),
+                source: object(&root["meshes"][mesh.index()]["primitives"][prim.index()]),
             });
         }
-        meshes.push((mesh.name().map(str::to_string), prims));
+        meshes.push((object(&root["meshes"][mesh.index()]), prims));
     }
     if doc.skins().len() > 0 || doc.animations().len() > 0 {
         tracing::warn!("skins and animations are not preserved by optimize");
     }
 
-    let mut root = serde_json::to_value(doc.as_json())?;
-    root["meshes"] = builder.push_meshes(meshes, opts)?;
+    let has_meshes = !meshes.is_empty();
+    if has_meshes {
+        root["meshes"] = builder.push_meshes(meshes, opts)?;
+    }
 
     let mut images = Vec::new();
     for img in doc.images() {
         let (bytes, mime) = gltf_image_bytes(&img, &loaded)?;
         let (bytes, mime) = fit_texture(bytes, mime, opts.max_texture_size)?;
         let view = builder.push_view(&bytes, None);
-        let mut entry = json!({ "bufferView": view, "mimeType": mime });
-        if let Some(n) = img.name() {
-            entry["name"] = json!(n);
-        }
-        images.push(entry);
+        let mut entry = object(&root["images"][img.index()]);
+        entry.remove("uri");
+        entry.insert("bufferView".into(), json!(view));
+        entry.insert("mimeType".into(), json!(mime));
+        images.push(Value::Object(entry));
     }
 
     let obj = root
@@ -518,8 +602,11 @@ fn rebuild_obj(input: &Path, opts: &OptimizeOptions) -> Result<Vec<u8>, AssetFor
                 positions,
                 indices: mesh.indices.clone(),
                 material: mesh.material_id.filter(|&i| i < materials.len()),
+                source: Map::new(),
             };
-            (Some(m.name.clone()), vec![prim])
+            let mut named = Map::new();
+            named.insert("name".into(), json!(m.name));
+            (named, vec![prim])
         })
         .collect();
     let meshes_json = builder.push_meshes(meshes, opts)?;

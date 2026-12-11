@@ -61,6 +61,10 @@ pub struct OptimizeParams {
     /// Downscale textures larger than this many pixels on either side (keeps aspect ratio).
     #[serde(default)]
     pub max_texture_size: Option<u32>,
+    /// Reach target_ratio even if it deforms the shape. Use only after a run returned
+    /// target_reached=false, and tell the user to check the result visually.
+    #[serde(default)]
+    pub aggressive: bool,
 }
 
 pub fn inspect(p: InspectParams) -> Result<AssetReport, String> {
@@ -76,6 +80,7 @@ pub fn optimize(p: OptimizeParams) -> Result<OptimizeResult, String> {
     let opts = OptimizeOptions {
         target_ratio: p.target_ratio,
         max_texture_size: p.max_texture_size,
+        aggressive: p.aggressive,
         ..OptimizeOptions::default()
     };
     core::optimize_file(

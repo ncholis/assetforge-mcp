@@ -52,6 +52,9 @@ pub enum Command {
         /// Downscale textures larger than this many pixels.
         #[arg(long = "max-texture")]
         max_texture: Option<u32>,
+        /// Reach --ratio even if it deforms the shape (ignores --error).
+        #[arg(long)]
+        aggressive: bool,
     },
     /// Run the MCP server on stdio.
     Serve,
@@ -105,11 +108,13 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
             ratio,
             error,
             max_texture,
+            aggressive,
         } => {
             let opts = OptimizeOptions {
                 target_ratio: ratio,
                 target_error: error,
                 max_texture_size: max_texture,
+                aggressive,
             };
             let result = core::optimize_file(&input, &output, opts)?;
             print_optimize(&result);
@@ -228,6 +233,10 @@ fn print_optimize(o: &OptimizeResult) {
             human_bytes(o.optimized_size_bytes)
         ),
     );
+    if !o.target_reached {
+        println!();
+        println!("note: stopped above the target ratio. Raise --error, or add --aggressive.");
+    }
 }
 
 fn row(label: &str, value: &str) {

@@ -2,7 +2,7 @@
 
 use std::f32::consts::PI;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use assetforge_mcp::core::{
     AssetFormat, OptimizeOptions, TargetProfile, inspect_file, optimize_file, validate_report,
@@ -20,8 +20,15 @@ fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("assetforge-test-{}-{name}", std::process::id()))
 }
 
-/// UV sphere of radius 1 with normals, UVs and one embedded PNG texture.
 fn write_sphere_glb(name: &str, scale: f32) -> PathBuf {
+    let (root, bin) = sphere_parts(scale);
+    let path = temp_path(name);
+    std::fs::write(&path, glb_bytes(&root, &bin)).unwrap();
+    path
+}
+
+/// UV sphere of radius 1 with normals, UVs and one embedded PNG texture.
+fn sphere_parts(scale: f32) -> (Value, Vec<u8>) {
     let mut positions = Vec::new();
     let mut uvs = Vec::new();
     for i in 0..=STACKS {
@@ -107,9 +114,14 @@ fn write_sphere_glb(name: &str, scale: f32) -> PathBuf {
         "buffers": [{ "byteLength": bin.len() }]
     });
 
-    let path = temp_path(name);
-    std::fs::write(&path, glb_bytes(&root, &bin)).unwrap();
-    path
+    (root, bin)
+}
+
+/// JSON chunk of a GLB file.
+fn glb_json(path: &Path) -> Value {
+    let bytes = std::fs::read(path).unwrap();
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    serde_json::from_slice(&bytes[20..20 + len]).unwrap()
 }
 
 /// Minimal GLB container writer, independent of the crate under test.
@@ -313,4 +325,102 @@ fn flags_empty_and_unsupported_inputs() {
     assert!(inspect_file(&temp_path("model.fbx")).is_err());
     assert!("roblox".parse::<TargetProfile>().is_ok());
     assert!("blender".parse::<TargetProfile>().is_err());
+}
+
+#[test]
+fn required_material_extensions_are_read_and_preserved() {
+    let (mut root, bin) = sphere_parts(1.0);
+    let names = json!(["KHR_materials_transmission", "KHR_texture_transform"]);
+    root["extensionsUsed"] = names.clone();
+    root["extensionsRequired"] = names;
+    let transmission = json!({ "transmissionFactor": 0.5 });
+    let transform = json!({ "scale": [2.0, 2.0] });
+    root["materials"][0]["extensions"]["KHR_materials_transmission"] = transmission.clone();
+    root["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["extensions"]["KHR_texture_transform"] =
+        transform.clone();
+    let input = temp_path("ext.glb");
+    std::fs::write(&input, glb_bytes(&root, &bin)).unwrap();
+
+    assert_eq!(inspect_file(&input).unwrap().triangles, SPHERE_TRIANGLES);
+
+    let output = temp_path("ext.out.glb");
+    optimize_file(&input, &output, OptimizeOptions::default()).unwrap();
+    let out = glb_json(&output);
+    let material = &out["materials"][0];
+    assert_eq!(
+        material["extensions"]["KHR_materials_transmission"],
+        transmission
+    );
+    assert_eq!(
+        material["pbrMetallicRoughness"]["baseColorTexture"]["extensions"]["KHR_texture_transform"],
+        transform
+    );
+    assert_eq!(out["extensionsRequired"], root["extensionsRequired"]);
+}
+
+#[test]
+fn rejects_compressed_geometry_with_a_clear_message() {
+    let (mut root, bin) = sphere_parts(1.0);
+    root["extensionsUsed"] = json!(["KHR_draco_mesh_compression"]);
+    root["extensionsRequired"] = json!(["KHR_draco_mesh_compression"]);
+    let input = temp_path("draco.glb");
+    std::fs::write(&input, glb_bytes(&root, &bin)).unwrap();
+    let message = inspect_file(&input).unwrap_err().to_string();
+    assert!(message.contains("KHR_draco_mesh_compression"), "{message}");
+}
+
+/// Disconnected quads, like foliage: edge collapse alone cannot remove any of them.
+#[test]
+fn aggressive_reaches_the_target_on_disconnected_geometry() {
+    let mut obj = String::new();
+    for i in 0..900 {
+        let (x, y) = ((i % 30) as f32, (i / 30) as f32);
+        let (x1, y1, base) = (x + 0.5, y + 0.5, i * 4 + 1);
+        obj += &format!("v {x} {y} 0\nv {x1} {y} 0\nv {x1} {y1} 0\nv {x} {y1} 0\n");
+        obj += &format!("f {} {} {} {}\n", base, base + 1, base + 2, base + 3);
+    }
+    let input = temp_path("quads.obj");
+    std::fs::write(&input, obj).unwrap();
+
+    let opts = OptimizeOptions {
+        target_ratio: 0.1,
+        ..OptimizeOptions::default()
+    };
+    let plain = optimize_file(&input, &temp_path("quads.plain.glb"), opts.clone()).unwrap();
+    assert!(!plain.target_reached, "{plain:?}");
+
+    let opts = OptimizeOptions {
+        aggressive: true,
+        ..opts
+    };
+    let forced = optimize_file(&input, &temp_path("quads.forced.glb"), opts).unwrap();
+    assert!(forced.target_reached, "{forced:?}");
+    assert!(forced.optimized_triangles > 0 && forced.optimized_triangles <= 180);
+}
+
+#[test]
+fn gltf_size_includes_external_buffers_and_images() {
+    let (mut root, bin) = sphere_parts(1.0);
+    let png_view = root["images"][0]["bufferView"].as_u64().unwrap() as usize;
+    let view = &root["bufferViews"][png_view];
+    let offset = view["byteOffset"].as_u64().unwrap() as usize;
+    let png = bin[offset..offset + view["byteLength"].as_u64().unwrap() as usize].to_vec();
+
+    let pid = std::process::id();
+    let bin_name = format!("assetforge-test-{pid}-ext size.bin");
+    let png_name = format!("assetforge-test-{pid}-ext.png");
+    // Percent-encoded on purpose: URIs with spaces must resolve.
+    root["buffers"][0]["uri"] = json!(bin_name.replace(' ', "%20"));
+    root["images"][0] = json!({ "uri": png_name, "name": "albedo" });
+    std::fs::write(std::env::temp_dir().join(&bin_name), &bin).unwrap();
+    std::fs::write(std::env::temp_dir().join(&png_name), &png).unwrap();
+    let input = temp_path("external.gltf");
+    let json = serde_json::to_vec(&root).unwrap();
+    std::fs::write(&input, &json).unwrap();
+
+    let report = inspect_file(&input).unwrap();
+    assert_eq!(
+        report.file_size_bytes,
+        (json.len() + bin.len() + png.len()) as u64
+    );
 }

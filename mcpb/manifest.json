@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "assetforge-mcp",
   "display_name": "AssetForge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Inspect, validate and optimize 3D assets (.glb, .gltf, .obj). No Blender, no GPU.",
   "author": { "name": "ncholis", "url": "https://github.com/ncholis" },
   "repository": { "type": "git", "url": "https://github.com/ncholis/assetforge-mcp" },

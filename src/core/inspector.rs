@@ -36,7 +36,8 @@ pub(crate) struct LoadedGltf {
 
 pub(crate) fn load_gltf(path: &Path) -> Result<LoadedGltf, AssetForgeError> {
     let bytes = fs::read(path).map_err(|e| AssetForgeError::io(path, e))?;
-    let gltf::Gltf { document, blob } = gltf::Gltf::from_slice(&bytes)?;
+    let gltf::Gltf { document, blob } = gltf::Gltf::from_slice_without_validation(&bytes)?;
+    validate_gltf(&document)?;
     let base = base_dir(path);
     let buffers = gltf::import_buffers(&document, Some(&base), blob)?;
     Ok(LoadedGltf {
@@ -44,6 +45,62 @@ pub(crate) fn load_gltf(path: &Path) -> Result<LoadedGltf, AssetForgeError> {
         buffers,
         base,
     })
+}
+
+/// Required extensions that change how geometry is stored, which this crate cannot decode.
+const UNREADABLE_EXTENSIONS: [&str; 4] = [
+    "KHR_draco_mesh_compression",
+    "KHR_meshopt_compression",
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization",
+];
+
+/// `gltf`'s own validation, minus its rejection of every required extension it does not model.
+/// Material, texture and light extensions do not affect geometry, so they are accepted.
+fn validate_gltf(doc: &gltf::Document) -> Result<(), AssetForgeError> {
+    use gltf::json::validation::{Error, Validate};
+    let root = doc.as_json();
+    if let Some(ext) = root
+        .extensions_required
+        .iter()
+        .find(|e| UNREADABLE_EXTENSIONS.contains(&e.as_str()))
+    {
+        return Err(AssetForgeError::InvalidAsset(format!(
+            "required extension {ext} is not supported: re-export without geometry compression or quantization"
+        )));
+    }
+    let mut errors = Vec::new();
+    root.validate(root, gltf::json::Path::new, &mut |path, error| {
+        let path = path();
+        if !(error == Error::Unsupported && path.as_str().starts_with("extensionsRequired")) {
+            errors.push((path, error));
+        }
+    });
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(gltf::Error::Validation(errors).into())
+    }
+}
+
+/// Resolves a relative URI, which may or may not be percent-encoded.
+fn resolve_uri(base: &Path, uri: &str) -> PathBuf {
+    let file = base.join(uri);
+    if file.exists() {
+        file
+    } else {
+        base.join(percent_decode(uri))
+    }
+}
+
+/// Total size of the distinct files an asset references next to itself.
+fn external_bytes(files: impl IntoIterator<Item = PathBuf>) -> u64 {
+    let unique: std::collections::HashSet<PathBuf> = files.into_iter().collect();
+    unique
+        .iter()
+        .filter_map(|f| fs::metadata(f).ok())
+        .map(|m| m.len())
+        .sum()
 }
 
 fn base_dir(path: &Path) -> PathBuf {
@@ -74,10 +131,7 @@ pub(crate) fn gltf_image_bytes<'a>(
             Ok((Cow::Borrowed(bytes), mime_type.to_string()))
         }
         gltf::image::Source::Uri { uri, mime_type } if !uri.starts_with("data:") => {
-            let mut file = loaded.base.join(uri);
-            if !file.exists() {
-                file = loaded.base.join(percent_decode(uri));
-            }
+            let file = resolve_uri(&loaded.base, uri);
             let bytes = fs::read(&file).map_err(|e| AssetForgeError::io(&file, e))?;
             let mime = match mime_type {
                 Some(m) => m.to_string(),
@@ -273,6 +327,21 @@ fn inspect_gltf(
         })
         .collect();
 
+    let buffer_uris = doc.buffers().filter_map(|b| match b.source() {
+        gltf::buffer::Source::Uri(uri) => Some(uri),
+        gltf::buffer::Source::Bin => None,
+    });
+    let image_uris = doc.images().filter_map(|i| match i.source() {
+        gltf::image::Source::Uri { uri, .. } => Some(uri),
+        gltf::image::Source::View { .. } => None,
+    });
+    let external = external_bytes(
+        buffer_uris
+            .chain(image_uris)
+            .filter(|uri| !uri.starts_with("data:"))
+            .map(|uri| resolve_uri(&loaded.base, uri)),
+    );
+
     if doc.meshes().len() == 0 {
         anomalies.push("asset contains no meshes".into());
     }
@@ -280,7 +349,7 @@ fn inspect_gltf(
     Ok(AssetReport {
         path: path.display().to_string(),
         format,
-        file_size_bytes,
+        file_size_bytes: file_size_bytes + external,
         vertices,
         triangles,
         meshes: doc.meshes().len(),
@@ -412,10 +481,13 @@ fn inspect_obj(path: &Path, file_size_bytes: u64) -> Result<AssetReport, AssetFo
         }
     }
 
+    // Textures are part of the asset's weight. The .mtl file is negligible and not counted.
+    let external = external_bytes(textures.iter().map(|t| base.join(&t.name)));
+
     Ok(AssetReport {
         path: path.display().to_string(),
         format: AssetFormat::Obj,
-        file_size_bytes,
+        file_size_bytes: file_size_bytes + external,
         vertices,
         triangles,
         meshes: models.len(),

@@ -23,6 +23,24 @@ Run it as a CLI in your build pipeline, or as an MCP server so an AI agent can c
                                        .glb .gltf .obj                     optimized .glb
 ```
 
+## Results
+
+Left: original. Right: `assetforge-mcp optimize` output, rendered in Blender with the same camera and lighting.
+
+![Original and optimized models side by side](assets/results.jpg)
+
+| Model | Triangles | Size | Command | Visual result |
+|-------|----------:|-----:|---------|---------------|
+| ToyCar | 108,936 → 12,337 | 5.2 → 2.2 MB | `--ratio 0.087 --max-texture 1024` | Practically identical |
+| Rock cliff | 194,080 → 9,703 | 8.0 → 2.8 MB | `--ratio 0.05 --max-texture 1024` | Same with textures; fine cracks gone from the bare mesh |
+| Power poles | 200,610 → 6,736 | 11.8 → 5.2 MB | `--ratio 0.05 --max-texture 1024 --aggressive` | Broken: thin poles disappear |
+
+The default mode protects the shape and may stop above the requested ratio (ToyCar was asked for 8.7% and kept 11.3%). `--aggressive` always pushes further and suits only objects seen from far away.
+
+Across 648 real-world `.glb`/`.gltf` files, all 648 could be inspected.
+
+Models: ToyCar from the [Khronos glTF Sample Assets](https://github.com/KhronosGroup/glTF-Sample-Assets), the others from [Poly Haven](https://polyhaven.com), all CC0.
+
 ## Features
 
 - **Inspect**: vertices, triangles, meshes, materials, world-space bounding box in meters (node transforms applied), every texture with size and MIME type.
@@ -95,7 +113,7 @@ Add `--scope user` to make it available in every project.
 |------|-----------|---------|
 | `inspect_3d_asset` | `file_path` | `AssetReport` |
 | `validate_3d_asset` | `file_path`, `target`: `roblox` \| `threejs` \| `unity` | `ValidationResult` (`passed`, `errors`, `warnings`, `report`) |
-| `optimize_3d_asset` | `input_path`, `output_path`, `target_ratio` (0.05–1.0, default 0.5), `max_texture_size` (optional) | `OptimizeResult` |
+| `optimize_3d_asset` | `input_path`, `output_path`, `target_ratio` (0.05–1.0, default 0.5), `max_texture_size` (optional), `aggressive` (optional) | `OptimizeResult` |
 
 Pass absolute paths. Tool errors (missing file, bad option) come back as MCP tool errors with a readable message, not protocol errors. Set `RUST_LOG=debug` to see server logs on stderr.
 
@@ -104,7 +122,7 @@ Pass absolute paths. Tool errors (missing file, bad option) come back as MCP too
 ```text
 assetforge-mcp inspect  <FILE> [--json]
 assetforge-mcp validate <FILE> --target <roblox|threejs|unity> [--json]
-assetforge-mcp optimize <INPUT> -o <OUTPUT.glb> [--ratio 0.5] [--error 0.01] [--max-texture 1024]
+assetforge-mcp optimize <INPUT> -o <OUTPUT.glb> [--ratio 0.5] [--error 0.01] [--max-texture 1024] [--aggressive]
 assetforge-mcp serve
 ```
 
@@ -155,7 +173,7 @@ $ assetforge-mcp optimize sphere.glb -o sphere.roblox.glb --ratio 0.5 --max-text
 sphere.glb -> sphere.roblox.glb
 
 triangles   16,128 -> 8,063  (-50.0%)
-size        471.0 KB -> 196.6 KB
+size        471.0 KB -> 196.5 KB
 
 $ assetforge-mcp validate sphere.roblox.glb --target roblox
 PASS  sphere.roblox.glb  (target: roblox)
@@ -180,6 +198,8 @@ Every profile also warns, without failing, when any dimension exceeds 100 m or t
 - Simplifies every triangle primitive with `meshopt::simplify` (default error bound 1% of mesh extents). Triangle strips and fans become lists. Points and lines pass through.
 - Only the index buffer is rewritten, so kept vertices keep their exact normals, tangents, UVs and colors. Unused vertices are dropped and the rest reordered for vertex-fetch locality.
 - Keeps node hierarchy and transforms, scenes, cameras, materials, textures and samplers.
+- `--ratio` is a goal, not a guarantee: seams, borders and disconnected parts (foliage) can stop the simplifier early. The result then says so (`target_reached: false`). `--aggressive` forces the ratio with vertex clustering, at a visible cost in shape. Check the output in a viewer.
+- Required material and texture extensions (`KHR_texture_transform`, `KHR_materials_*`, ...) are accepted and their data is preserved. Required Draco, meshopt compression and mesh quantization are rejected with an error.
 - Drops skins, animations and morph targets (simplification invalidates them), and Draco/meshopt compression (output is uncompressed float data).
 - Textures above `--max-texture` are resized with Lanczos3, aspect ratio preserved, re-encoded in the source format (JPEG at quality 90). All images end up embedded in the `.glb`.
 - OBJ input is converted to glTF: MTL diffuse color and diffuse/normal maps become PBR materials.
